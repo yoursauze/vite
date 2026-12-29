@@ -3337,8 +3337,14 @@ const stylProcessor = (
           code,
           map: formatStylusSourceMap(map, root),
           additionalMap,
-          // Concat imports deps with computed deps
-          deps: [...deps, ...importsDeps],
+          // Stylus uses glob's posix mode, which prefixes Windows drive paths
+          // with //?/. Watch events use the ordinary drive path.
+          deps: [
+            ...(isWindows
+              ? deps.map((dep) => dep.replace(/^\/\/\?\/(?=[a-z]:\/)/i, ''))
+              : deps),
+            ...importsDeps,
+          ],
         }
       } catch (e) {
         const wrapped = new Error(`[stylus] ${e.message}`)
