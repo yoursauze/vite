@@ -8,7 +8,25 @@ import { escapePath } from 'tinyglobby'
 import type { FSWatcher, WatchOptions } from '#dep-types/chokidar'
 import { withTrailingSlash } from '../shared/utils'
 import type { Logger } from './logger'
-import { arraify, normalizePath } from './utils'
+import { arraify, isParentDirectory, normalizePath } from './utils'
+
+// Rolldown can report the physical target of a Windows junction, while
+// preserveSymlinks keeps module IDs under the configured root. Map just that
+// prefix, even for unlink events where the file no longer exists.
+export function createWatchPathNormalizer(
+  root: string,
+  realRoot: string,
+): (file: string) => string {
+  if (root === realRoot) return normalizePath
+  const prefix = withTrailingSlash(realRoot)
+  const target = withTrailingSlash(root)
+  return (file: string) => {
+    const normalized = normalizePath(file)
+    return isParentDirectory(prefix, normalized)
+      ? target + normalized.slice(prefix.length)
+      : normalized
+  }
+}
 
 export function getResolvedOutDirs(
   root: string,

@@ -23,6 +23,7 @@ import type {
   ForwardConsoleOptions,
   ResolvedForwardConsoleOptions,
 } from '../../shared/forwardConsole'
+import { isWindows } from '../../shared/utils'
 import type { InlineConfig, ResolvedConfig } from '../config'
 import { isResolvedConfig, resolveConfig } from '../config'
 import {
@@ -63,6 +64,7 @@ import {
   normalizePath,
   resolveHostname,
   resolveServerUrls,
+  safeRealpathSync,
   setupHmrWsOptionCompat,
   setupSIGTERMListener,
   teardownSIGTERMListener,
@@ -70,6 +72,7 @@ import {
 import {
   convertToChokidarOptions,
   createNoopWatcher,
+  createWatchPathNormalizer,
   getResolvedOutDirs,
   makeWatcherCloseFinal,
   resolveChokidarOptions,
@@ -1012,6 +1015,21 @@ function setupWatcherListeners(
   const { watcher } = server
   const { publicDir, server: serverConfig } = server.config
 
+  let normalizeWatchPath = normalizePath
+  if (
+    isWindows &&
+    server.config.experimental.rolldownWatcher &&
+    server.config.resolve.preserveSymlinks
+  ) {
+    const { root } = server.config
+    try {
+      const realRoot = normalizePath(safeRealpathSync(root))
+      normalizeWatchPath = createWatchPathNormalizer(root, realRoot)
+    } catch {
+      // The configured root might not exist yet.
+    }
+  }
+
   const onHMRUpdate = async (
     type: 'create' | 'delete' | 'update',
     file: string,
@@ -1022,7 +1040,7 @@ function setupWatcherListeners(
   }
 
   const onFileAddUnlink = async (file: string, isUnlink: boolean) => {
-    file = normalizePath(file)
+    file = normalizeWatchPath(file)
     reloadOnTsconfigChange(server, file)
 
     await Promise.all(
@@ -1060,7 +1078,7 @@ function setupWatcherListeners(
   }
 
   const onFileChange = async (file: string) => {
-    file = normalizePath(file)
+    file = normalizeWatchPath(file)
     reloadOnTsconfigChange(server, file)
 
     await Promise.all(
