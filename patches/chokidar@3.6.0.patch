@@ -1,8 +1,79 @@
 diff --git a/index.js b/index.js
-index 8752893ca4986cf05103a46c438223b7ee4e1907..9185d79f6ee5194bf259dd252b8105d9846cda6c 100644
+index 8752893ca4986cf05103a46c438223b7ee4e1907..dce23828482bb7e2091224f03c50994012f3780b 100644
 --- a/index.js
 +++ b/index.js
-@@ -915,6 +915,8 @@ _closePath(path) {
+@@ -505,6 +505,8 @@ close() {
+ 
+   // Memory management.
+   this.removeAllListeners();
++  this._pendingUnlinks?.clear();
++  this._pendingWrites?.forEach(write => write.cancelWait());
+   const closers = [];
+   this._closers.forEach(closerList => closerList.forEach(closer => {
+     const promise = closer();
+@@ -839,6 +841,7 @@ _hasReadPermissions(stats) {
+  * @returns {void}
+ */
+ _remove(directory, item, isDirectory) {
++  if (this.closed) return;
+   // if what is being deleted is a directory, get that directory's paths
+   // for recursive deleting and cleaning of watched object
+   // if it is not a directory, nestedDirectoryChildren will be empty array
+@@ -852,6 +855,21 @@ _remove(directory, item, isDirectory) {
+   // via multiple paths (such as _handleFile and _handleDir)
+   if (!this._throttle('remove', path, 100)) return;
+ 
++  // Recursive removal also retires shared watches on descendant directories and files.
++  if (this._nodeFsHandler?._trackDirIds) {
++    const dir = this._watched.get(fullPath);
++    // Losing the last file can trigger a late DirEntry.remove on the
++    // other watcher's root. Keep its explicit subscription until close.
++    const renewing = this._nodeFsHandler._invalidateWatch(fullPath, dir?.direct);
++    if (dir?.direct && renewing) {
++      if (!dir.missing) {
++        dir.missing = true;
++        this._emit(EV_UNLINK_DIR, path);
++      }
++      return;
++    }
++  }
++
+   // if the only watched file is removed, watch for its return
+   if (!isDirectory && !this.options.useFsEvents && this._watched.size === 1) {
+     this.add(directory, item, true);
+@@ -864,10 +882,11 @@ _remove(directory, item, isDirectory) {
+ 
+   // Recursively remove children directories / files.
+   nestedDirectoryChildren.forEach(nested => this._remove(path, nested));
++  if (this.closed) return;
+ 
+   // Check if item was on the watched list and remove it
+   const parent = this._getWatchedDir(directory);
+-  const wasTracked = parent.has(item);
++  let wasTracked = parent.has(item);
+   parent.remove(item);
+ 
+   // Fixes issue #1042 -> Relative paths were detected and added as symlinks
+@@ -884,7 +903,8 @@ _remove(directory, item, isDirectory) {
+   if (this.options.cwd) relPath = sysPath.relative(this.options.cwd, path);
+   if (this.options.awaitWriteFinish && this._pendingWrites.has(relPath)) {
+     const event = this._pendingWrites.get(relPath).cancelWait();
+-    if (event === EV_ADD) return;
++    // Suppress unlink for an unreported add, but still close the old watch.
++    if (event === EV_ADD) wasTracked = false;
+   }
+ 
+   // The Entry will either be a directory that just got removed
+@@ -895,7 +915,7 @@ _remove(directory, item, isDirectory) {
+   if (wasTracked && !this._isIgnored(path)) this._emit(eventName, path);
+ 
+   // Avoid conflicts if we later create another file with the same name
+-  if (!this.options.useFsEvents) {
++  if (!this.closed && !this.options.useFsEvents) {
+     this._closePath(path);
+   }
+ }
+@@ -915,6 +935,8 @@ _closePath(path) {
   * @param {Path} path
   */
  _closeFile(path) {
@@ -11,7 +82,7 @@ index 8752893ca4986cf05103a46c438223b7ee4e1907..9185d79f6ee5194bf259dd252b8105d9
    const closers = this._closers.get(path);
    if (!closers) return;
    closers.forEach(closer => closer());
-@@ -928,6 +930,8 @@ _closeFile(path) {
+@@ -928,6 +950,8 @@ _closeFile(path) {
   */
  _addPathCloser(path, closer) {
    if (!closer) return;
@@ -34,3 +105,347 @@ index fe29393c179d3d6673f996ca6f95bbc83f9a0699..0a341f3d6a2f1497486a23ea99b3c6da
      if (
        opts.depth !== undefined &&
        calcDepth(fullPath, realPath) > opts.depth
+diff --git a/lib/nodefs-handler.js b/lib/nodefs-handler.js
+index 199cfe9f9fff5a2f5267c67a004b1fa92ec56649..3d735eac3dbab9ca6eab9b37f8eabeffff81b4d3 100644
+--- a/lib/nodefs-handler.js
++++ b/lib/nodefs-handler.js
+@@ -93,6 +93,82 @@ const isEmptySet = (val) => val instanceof Set ? val.size === 0 : !val;
+  */
+ const FsWatchInstances = new Map();
+ 
++// Multiple roots can share a directory which disappears during replacement.
++// If its return is delayed, watch the closest existing parent until it reappears.
++// Share this temporary watch across missing siblings, including individual files.
++const pendingParents = new Map();
++const renewSharedWatch = (path, cont, isDir) => {
++  if (FsWatchInstances.get(path) !== cont || !cont.watcherUnusable) return;
++  const onError = fsWatchBroadcast.bind(null, path, KEY_ERR);
++  let missing = false;
++  const opened = openSharedWatch(path, path, {persistent: true}, cont, error => {
++    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') missing = true;
++    else onError(error);
++  });
++  if (opened) {
++    if (isDir) fsWatchBroadcast(path, KEY_LISTENERS, path);
++    return;
++  }
++  if (!missing || cont.waiting) return;
++  let child = path;
++  while (true) {
++    const parent = sysPath.dirname(child);
++    if (parent === child) return;
++    let pending = pendingParents.get(parent);
++    if (!pending) {
++      const tasks = new Set();
++      const retry = (failed = false) => {
++        if (pendingParents.get(parent) !== pending) return;
++        // A failed handle stays invalid even if the same name already
++        // identifies a new parent. Detach it before retries share a new one.
++        if (failed) {
++          pendingParents.delete(parent);
++          pending.handle.close();
++        }
++        for (const task of [...tasks]) task(failed);
++      };
++      try {
++        const id = fs.statSync(parent, {bigint: true}).ino;
++        const handle = fs.watch(parent, () => {
++          if (pendingParents.get(parent) !== pending) return;
++          let current;
++          try { current = fs.statSync(parent, {bigint: true}).ino; } catch {}
++          retry(current !== id);
++        });
++        handle.on(EV_ERROR, () => retry(true));
++        pending = {handle, tasks};
++        pendingParents.set(parent, pending);
++      } catch (error) {
++        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') return onError(error);
++        child = parent;
++        continue;
++      }
++    }
++    const resume = (failed = false) => {
++      if (cont.watcher !== temporary) return;
++      if (!failed && !fs.existsSync(child)) return;
++      temporary.close();
++      cont.watcher = undefined;
++      renewSharedWatch(path, cont, isDir);
++    };
++    const temporary = {close() {
++      pending.tasks.delete(resume);
++      if (!pending.tasks.size && pendingParents.get(parent) === pending) {
++        pendingParents.delete(parent);
++        pending.handle.close();
++      }
++      cont.waiting = false;
++    }};
++    pending.tasks.add(resume);
++    cont.watcher?.close();
++    cont.watcher = temporary;
++    cont.waiting = true;
++    // The child may have returned between the failed open and fs.watch.
++    if (fs.existsSync(child)) queueMicrotask(resume);
++    return;
++  }
++};
++
+ /**
+  * Instantiates the fs_watch interface
+  * @param {String} path to be watched
+@@ -138,6 +214,38 @@ const fsWatchBroadcast = (fullPath, type, val1, val2, val3) => {
+   });
+ };
+ 
++// Replace just the native handle. Closers and broadcasts keep the same container.
++const openSharedWatch = (path, fullPath, options, cont, errHandler) => {
++  const watcher = createFsWatchInstance(
++    path,
++    options,
++    fsWatchBroadcast.bind(null, fullPath, KEY_LISTENERS),
++    errHandler,
++    fsWatchBroadcast.bind(null, fullPath, KEY_RAW)
++  );
++  if (!watcher) return;
++  watcher.on(EV_ERROR, async (error) => {
++    if (cont.watcher !== watcher) return;
++    const broadcastErr = fsWatchBroadcast.bind(null, fullPath, KEY_ERR);
++    cont.watcherUnusable = true; // documented since Node 10.4.1
++    // Workaround for https://github.com/joyent/node/issues/4337
++    if (isWindows && error.code === 'EPERM') {
++      try {
++        const fd = await open(path, 'r');
++        await close(fd);
++        if (cont.watcher === watcher) broadcastErr(error);
++      } catch (err) {}
++    } else {
++      broadcastErr(error);
++    }
++  });
++  const previous = cont.watcher;
++  cont.watcher = watcher;
++  cont.watcherUnusable = false;
++  previous?.close();
++  return watcher;
++};
++
+ /**
+  * Instantiates the fs_watch interface or binds listeners
+  * to an existing one covering the same file system entry
+@@ -148,49 +256,27 @@ const fsWatchBroadcast = (fullPath, type, val1, val2, val3) => {
+  */
+ const setFsWatchListener = (path, fullPath, options, handlers) => {
+   const {listener, errHandler, rawEmitter} = handlers;
+-  let cont = FsWatchInstances.get(fullPath);
+-
+-  /** @type {fs.FSWatcher=} */
+-  let watcher;
+   if (!options.persistent) {
+-    watcher = createFsWatchInstance(
++    const watcher = createFsWatchInstance(
+       path, options, listener, errHandler, rawEmitter
+     );
+     return watcher.close.bind(watcher);
+   }
++
++  let cont = FsWatchInstances.get(fullPath);
+   if (cont) {
++    if (isWindows && cont.watcherUnusable &&
++        !openSharedWatch(path, fullPath, options, cont, errHandler)) return;
+     addAndConvert(cont, KEY_LISTENERS, listener);
+     addAndConvert(cont, KEY_ERR, errHandler);
+     addAndConvert(cont, KEY_RAW, rawEmitter);
+   } else {
+-    watcher = createFsWatchInstance(
+-      path,
+-      options,
+-      fsWatchBroadcast.bind(null, fullPath, KEY_LISTENERS),
+-      errHandler, // no need to use broadcast here
+-      fsWatchBroadcast.bind(null, fullPath, KEY_RAW)
+-    );
+-    if (!watcher) return;
+-    watcher.on(EV_ERROR, async (error) => {
+-      const broadcastErr = fsWatchBroadcast.bind(null, fullPath, KEY_ERR);
+-      cont.watcherUnusable = true; // documented since Node 10.4.1
+-      // Workaround for https://github.com/joyent/node/issues/4337
+-      if (isWindows && error.code === 'EPERM') {
+-        try {
+-          const fd = await open(path, 'r');
+-          await close(fd);
+-          broadcastErr(error);
+-        } catch (err) {}
+-      } else {
+-        broadcastErr(error);
+-      }
+-    });
+     cont = {
+       listeners: listener,
+       errHandlers: errHandler,
+-      rawEmitters: rawEmitter,
+-      watcher
++      rawEmitters: rawEmitter
+     };
++    if (!openSharedWatch(path, fullPath, options, cont, errHandler)) return;
+     FsWatchInstances.set(fullPath, cont);
+   }
+   // const index = cont.listeners.indexOf(listener);
+@@ -202,10 +288,7 @@ const setFsWatchListener = (path, fullPath, options, handlers) => {
+     delFromSet(cont, KEY_ERR, errHandler);
+     delFromSet(cont, KEY_RAW, rawEmitter);
+     if (isEmptySet(cont.listeners)) {
+-      // Check to protect against issue gh-730.
+-      // if (cont.watcherUnusable) {
+-      cont.watcher.close();
+-      // }
++      cont.watcher?.close();
+       FsWatchInstances.delete(fullPath);
+       HANDLER_KEYS.forEach(clearItem(cont));
+       cont.watcher = undefined;
+@@ -300,9 +383,23 @@ class NodeFsHandler {
+  */
+ constructor(fsW) {
+   this.fsw = fsW;
++  this._trackDirIds = isWindows && !fsW.options.usePolling;
+   this._boundHandleError = (error) => fsW._handleError(error);
+ }
+ 
++_invalidateWatch(fullPath, direct = false) {
++  const shared = FsWatchInstances.get(fullPath);
++  if (!shared) return;
++  shared.watcherUnusable = true;
++  if (shared.listeners instanceof Set && (direct || shared.listeners.size > 1)) {
++    // Capture each removal, even when a pending child scan finishes before
++    // its parent's rescan. Only renew subscriptions surviving unlink handlers.
++    const isDir = this.fsw._watched.has(fullPath);
++    queueMicrotask(() => renewSharedWatch(fullPath, shared, isDir));
++    return true;
++  }
++}
++
+ /**
+  * Watch file for changes with fs_watchFile or fs_watch.
+  * @param {String} path to file or dir
+@@ -396,7 +493,7 @@ _handleFile(file, stats, initialAdd) {
+ 
+   // emit an add event if we're supposed to
+   if (!(initialAdd && this.fsw.options.ignoreInitial) && this.fsw._isntIgnored(file)) {
+-    if (!this.fsw._throttle(EV_ADD, file, 0)) return;
++    if (!this.fsw._throttle(EV_ADD, file, 0)) return closer;
+     this.fsw._emit(EV_ADD, file, stats);
+   }
+ 
+@@ -454,15 +551,18 @@ async _handleSymlink(entry, directory, path, item) {
+ }
+ 
+ _handleRead(directory, initialAdd, wh, target, dir, depth, throttler) {
++  if (this.fsw.closed) return;
+   // Normalize the directory name on Windows
+   directory = sysPath.join(directory, EMPTY_STR);
+ 
++  // Don't let a scan of a deleted directory suppress or overwrite its replacement.
++  const previous = this.fsw._getWatchedDir(wh.path);
++  const stale = () => this._trackDirIds && this.fsw._watched.get(previous.path) !== previous;
+   if (!wh.hasGlob) {
+-    throttler = this.fsw._throttle('readdir', directory, 1000);
++    throttler = this.fsw._throttle('readdir', this._trackDirIds ? previous : directory, 1000);
+     if (!throttler) return;
+   }
+ 
+-  const previous = this.fsw._getWatchedDir(wh.path);
+   const current = new Set();
+ 
+   let stream = this.fsw._readdirp(directory, {
+@@ -486,6 +586,19 @@ _handleRead(directory, initialAdd, wh, target, dir, depth, throttler) {
+       stream = undefined;
+       return;
+     }
++    if (stale()) return;
++
++    // A replacement can keep the same name while fs.watch stays bound to
++    // the deleted directory. readdirp already supplies bigint IDs on Windows.
++    if (this._trackDirIds && (!target || target === item) && entry.stats.isDirectory()) {
++      const child = this.fsw._watched.get(entry.fullPath);
++      if (child?.ino !== undefined && child.ino !== entry.stats.ino) {
++        this.fsw._remove(directory, item);
++        if (this.fsw.closed) return;
++      }
++      this.fsw._getWatchedDir(path).ino = entry.stats.ino;
++    }
++
+     // Files that present in current directory snapshot
+     // but absent in previous are added to watch list and
+     // emit `add` event.
+@@ -495,6 +608,8 @@ _handleRead(directory, initialAdd, wh, target, dir, depth, throttler) {
+       // ensure relativeness of path is preserved in case of watcher reuse
+       path = sysPath.join(dir, sysPath.relative(dir, path));
+ 
++      // A new entry must not inherit the 100 ms removal throttle of the old one.
++      if (this._trackDirIds) this.fsw._throttled.get('remove')?.get(path)?.clear();
+       this._addToNodeFs(path, initialAdd, wh, depth + 1);
+     }
+   }).on(EV_ERROR, this._boundHandleError);
+@@ -508,6 +623,7 @@ _handleRead(directory, initialAdd, wh, target, dir, depth, throttler) {
+       const wasThrottled = throttler ? throttler.clear() : false;
+ 
+       resolve();
++      if (stale()) return;
+ 
+       // Files that absent in current directory snapshot
+       // but present in previous emit `remove` event
+@@ -527,8 +643,10 @@ _handleRead(directory, initialAdd, wh, target, dir, depth, throttler) {
+ 
+       stream = undefined;
+ 
+-      // one more time for any missed in case changes came in extremely quickly
+-      if (wasThrottled) this._handleRead(directory, false, wh, target, dir, depth, throttler);
++      // An unlink listener may close the watcher before the trailing read.
++      if (wasThrottled && !this.fsw.closed && !stale()) {
++        this._handleRead(directory, false, wh, target, dir, depth, throttler);
++      }
+     })
+   );
+ }
+@@ -547,13 +665,17 @@ _handleRead(directory, initialAdd, wh, target, dir, depth, throttler) {
+ async _handleDir(dir, stats, initialAdd, depth, target, wh, realpath) {
+   const parentDir = this.fsw._getWatchedDir(sysPath.dirname(dir));
+   const tracked = parentDir.has(sysPath.basename(dir));
++  // Concurrent rescans can discover the same replacement before stat resolves.
++  if (this._trackDirIds && tracked && depth > 0 && !wh.hasGlob && !target) return;
+   if (!(initialAdd && this.fsw.options.ignoreInitial) && !target && !tracked) {
+     if (!wh.hasGlob || wh.globFilter(dir)) this.fsw._emit(EV_ADD_DIR, dir, stats);
++    if (this.fsw.closed) return;
+   }
+ 
+   // ensure dir is tracked (harmless if redundant)
+   parentDir.add(sysPath.basename(dir));
+-  this.fsw._getWatchedDir(dir);
++  const watched = this.fsw._getWatchedDir(dir);
++  if (this._trackDirIds && depth === 0 && !target) watched.direct = true;
+   let throttler;
+   let closer;
+ 
+@@ -562,12 +684,17 @@ async _handleDir(dir, stats, initialAdd, depth, target, wh, realpath) {
+     if (!target) {
+       await this._handleRead(dir, initialAdd, wh, target, dir, depth, throttler);
+       if (this.fsw.closed) return;
++      if (this._trackDirIds && this.fsw._watched.get(watched.path) !== watched) return;
+     }
+ 
+     closer = this._watchWithNodeFs(dir, (dirPath, stats) => {
+       // if current directory is removed, do nothing
+       if (stats && stats.mtimeMs === 0) return;
+ 
++      if (watched.missing && fs.existsSync(dirPath)) {
++        watched.missing = false;
++        this.fsw._emit(EV_ADD_DIR, dir);
++      }
+       this._handleRead(dirPath, false, wh, target, dir, depth, throttler);
+     });
+   }
+@@ -635,6 +762,7 @@ async _addToNodeFs(path, initialAdd, priorWh, depth, target) {
+       }
+     } else {
+       closer = this._handleFile(wh.watchPath, stats, initialAdd);
++      if (this.fsw.closed) return closer?.();
+     }
+     ready();
+ 

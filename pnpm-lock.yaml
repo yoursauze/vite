@@ -192,7 +192,7 @@ snapshots:
 			"@volar/language-service>typescript@>=7": "-",
 		},
 		"patchedDependencies": {
-			"chokidar@3.6.0": "e17269188c54412478078f7ac7877c1d5a475a2f2438328e3a7e725513ccbf1f",
+			"chokidar@3.6.0": "251fa82e1b9e43379b4dc3afa266da5b0772ec50b4a0cafcc495728d5506c678",
 			"devframe@1.4.0": "7445b6dff52b624fcabd243c82135925cb96315c5f738b48097e72234eb1ae65",
 			"dotenv-expand@13.0.0": "49330a663821151418e003e822a82a6a61d2f0f8a6e3cab00c1c94815a112889",
 			"sirv@3.0.2": "bdff24dcf974e66c415307615e28db5fdf44c1b4aba389e84b0e094350655330",
