@@ -208,13 +208,12 @@ export function applyStaticAlias(
 export function serveRawFsMiddleware(
   server: ViteDevServer,
 ): Connect.NextHandleFunction {
-  const serveFromRoot = sirv(
-    '/',
-    sirvOptions({
-      environment: server.environments.client,
-      getHeaders: () => server.config.server.headers,
-    }),
-  )
+  const options = sirvOptions({
+    environment: server.environments.client,
+    getHeaders: () => server.config.server.headers,
+  })
+  const serveFromRoot = sirv('/', options)
+  const driveServers = new Map<string, typeof serveFromRoot>()
 
   // Keep the named function. The name is visible in debug logs via `DEBUG=connect:dispatcher ...`
   return function viteServeRawFsMiddleware(req, res, next) {
@@ -229,13 +228,23 @@ export function serveRawFsMiddleware(
         return next()
       }
 
+      let serve = serveFromRoot
       let newPathname = pathname.slice(FS_PREFIX.length)
-      if (isWindows) newPathname = newPathname.replace(/^[A-Z]:/i, '')
+      if (isWindows && /^[A-Z]:\//i.test(newPathname)) {
+        // sirv resolves '/' on the cwd drive, which can differ from the
+        // requested file's drive when the project root is a junction.
+        const driveRoot = newPathname.slice(0, 3).toUpperCase()
+        if (!driveServers.has(driveRoot)) {
+          driveServers.set(driveRoot, sirv(driveRoot, options))
+        }
+        serve = driveServers.get(driveRoot)!
+        newPathname = newPathname.slice(2)
+      }
       url.pathname = encodeURI(newPathname)
       req.url = url.href.slice(url.origin.length)
 
       try {
-        serveFromRoot(req, res, next)
+        serve(req, res, next)
       } catch (e) {
         if (e && 'code' in e && e.code === ERR_DENIED_FILE) {
           respondWithAccessDenied(e.path, server, res)
